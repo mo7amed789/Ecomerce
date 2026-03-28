@@ -1,10 +1,12 @@
 using Commerce.Middleware;
+using Commerce.Modules.Orders.Hubs;
 using Commerce.Modules.Orders.Services;
-using Commerce.Modules.Orders.Hubs; // ✅ مهم
 using Commerce.Security.JWT;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.IdentityModel.Tokens;
 using System.Text;
+using System.Threading.RateLimiting;
 
 namespace Commerce
 {
@@ -14,11 +16,17 @@ namespace Commerce
         {
             var builder = WebApplication.CreateBuilder(args);
 
+            var platformSection = builder.Configuration.GetSection("Platform");
+            var edition = platformSection["Edition"] ?? "Elite";
+            var enableRateLimiting = platformSection.GetValue("EnableRateLimiting", true);
+            var fixedWindowPermitLimit = platformSection.GetValue("RateLimit:PermitLimit", 120);
+            var fixedWindowSeconds = platformSection.GetValue("RateLimit:WindowSeconds", 60);
+
             // Logging
             builder.Logging.ClearProviders();
             builder.Logging.AddConsole();
 
-            // Controllers
+            // Controllers / API docs
             builder.Services.AddControllers();
             builder.Services.AddOpenApi();
 
@@ -31,15 +39,36 @@ namespace Commerce
             // SignalR
             builder.Services.AddSignalR();
 
+            // Health checks
+            builder.Services.AddHealthChecks();
+
+            // Response compression
+            builder.Services.AddResponseCompression();
+
             // Redis
             builder.Services.AddStackExchangeRedisCache(options =>
             {
                 options.Configuration = "localhost:6379";
             });
 
+            if (enableRateLimiting)
+            {
+                builder.Services.AddRateLimiter(options =>
+                {
+                    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                    options.AddFixedWindowLimiter("elite-fixed-window", limiterOptions =>
+                    {
+                        limiterOptions.PermitLimit = fixedWindowPermitLimit;
+                        limiterOptions.Window = TimeSpan.FromSeconds(fixedWindowSeconds);
+                        limiterOptions.QueueProcessingOrder = QueueProcessingOrder.OldestFirst;
+                        limiterOptions.QueueLimit = 0;
+                    });
+                });
+            }
+
             // JWT
             var jwtConfig = builder.Configuration.GetSection("Jwt");
-            var key = Encoding.UTF8.GetBytes(jwtConfig["Key"]); 
+            var key = Encoding.UTF8.GetBytes(jwtConfig["Key"] ?? string.Empty);
 
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 .AddJwtBearer(options =>
@@ -90,11 +119,25 @@ namespace Commerce
             app.UseMiddleware<ErrorMiddleware>();
 
             app.UseHttpsRedirection();
+            app.UseResponseCompression();
 
-            app.UseAuthentication(); 
+            if (enableRateLimiting)
+            {
+                app.UseRateLimiter();
+            }
+
+            app.UseAuthentication();
             app.UseAuthorization();
 
-            app.MapHub<OrderHub>("/ordersHub"); 
+            app.MapGet("/api/platform", () => Results.Ok(new
+            {
+                Edition = edition,
+                RateLimiting = enableRateLimiting,
+                TimestampUtc = DateTime.UtcNow
+            }));
+
+            app.MapHealthChecks("/health");
+            app.MapHub<OrderHub>("/ordersHub");
             app.MapControllers();
 
             app.Run();
